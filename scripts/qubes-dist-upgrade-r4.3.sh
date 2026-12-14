@@ -562,8 +562,25 @@ if [ "$assumeyes" == "1" ] || confirm "-> Launch upgrade process?"; then
         runuser -u "$user" -- qvm-appmenus --all --update
 
         echo "---> (STAGE 5) Creating LVM devices cache"
-        if [ -n "$(vgs)" ]; then
-            vgimportdevices --all
+        # Import only devices that the default global_filter of the R4.2 lvm2
+        # package accepted (QSB-078), unless lvm.conf sets its own. vgs ignores
+        # global_filter while a devices file is in use, hence --devicesfile "".
+        lvm_filter=()
+        if ! lvmconfig --typeconfig current | grep -q '^\s*global_filter='; then
+            lvm_filter=(--config 'devices/global_filter=[
+                "a|^/dev/disk/by-id/dm-uuid-CRYPT-LUKS[12]-|",
+                "a|^/dev/nvme[0-9]+n[0-9]+(p[0-9]+)?$|",
+                "a|^/dev/sd[a-z]+[0-9]*$|",
+                "a|^/dev/md[0-9]+(p[0-9]+)?$|",
+                "r|^/dev/disk/by-id/dm-uuid-CRYPT-PLAIN-qubes|",
+                "r|^/dev/disk/by-id/dm-uuid-CRYPT-PLAIN-vm|",
+                "r|^/dev/disk/by-id/dm-uuid-CRYPT-PLAIN-.*@crypt$|",
+                "a|^/dev/disk/by-id/dm-uuid-CRYPT-PLAIN-trusted-crypt-|",
+                "a|^/dev/loop[0-9]+p[0-9]+$|",
+                "r|.*|" ]')
+        fi
+        if [ -n "$(vgs --devicesfile "" "${lvm_filter[@]}")" ]; then
+            vgimportdevices --all "${lvm_filter[@]}"
         else
             lvmdevices --refresh --update
         fi
