@@ -136,6 +136,71 @@ get_volume_type() {
     lvs --noheadings --options lv_layout "$1" | tr -d ' '
 }
 
+# Check that LVM thin pools have enough free space for the upgrade. Running
+# out of space in a thin pool (data or metadata) during the upgrade can leave
+# dom0 and/or the qubes unusable. Thin pools may be overcommitted, so the
+# free space reported by filesystems (and checked by dnf) cannot be trusted.
+check_free_space() {
+    local stage="$1"
+    local root_vol_name root_pool_vg root_pool_name
+    local vg pool size data_pct meta_pct needed_gib free_gib problem problems=()
+
+    if ! command -v lvs >/dev/null; then
+        return
+    fi
+
+    root_vol_name=$(get_root_volume_name)
+    if [ -n "$root_vol_name" ]; then
+        root_pool_vg=${root_vol_name%%/*}
+        root_pool_name=$(lvs --noheadings -o pool_lv "$root_vol_name" 2>/dev/null | tr -d ' ' || :)
+    fi
+
+    while IFS='|' read -r vg pool size data_pct meta_pct; do
+        vg=${vg// /}
+        [ -n "$vg" ] || continue
+        needed_gib=0
+        # dom0 upgrade (downloaded packages, rewritten files kept alive by
+        # the Qubes42UpgradeBackup snapshot)
+        if [ "$vg" = "$root_pool_vg" ] && [ "$pool" = "$root_pool_name" ]; then
+            needed_gib=$((needed_gib + min_free_dom0_pool_gib))
+        fi
+        # templates and standalones upgrade (new volume revisions)
+        if [ -n "$(LC_ALL=C lvs --noheadings -o lv_name \
+                -S "vg_name=$vg && pool_lv=$pool && lv_name=~^vm-" 2>/dev/null || :)" ]; then
+            needed_gib=$((needed_gib + min_free_vm_pool_gib))
+        fi
+        free_gib=$(awk -v s="$size" -v p="${data_pct:-0}" \
+            'BEGIN { printf "%.1f", s * (100 - p) / 100 / 1024^3 }')
+        echo "INFO: LVM thin pool $vg/$pool: ${data_pct}% data and ${meta_pct}% metadata used, ${free_gib} GiB free"
+        if awk -v f="$free_gib" -v n="$needed_gib" 'BEGIN { exit !(f < n) }'; then
+            problems+=( "$vg/$pool has only ${free_gib} GiB free, at least ${needed_gib} GiB is recommended" )
+        fi
+        if awk -v m="${meta_pct:-0}" -v l="$max_pool_metadata_pct" 'BEGIN { exit !(m >= l) }'; then
+            problems+=( "$vg/$pool metadata is ${meta_pct}% full" )
+        fi
+    done < <(LC_ALL=C lvs --noheadings --units b --nosuffix --separator '|' \
+                -o vg_name,lv_name,lv_size,data_percent,metadata_percent \
+                -S 'segtype=thin-pool' 2>/dev/null || :)
+
+    if [ "${#problems[@]}" -eq 0 ]; then
+        return
+    fi
+    for problem in "${problems[@]}"; do
+        echo "ERROR: Not enough free space: $problem"
+    done
+    echo "Running out of space in a thin pool during the upgrade can make the system unusable."
+    echo "Free some space before continuing, for example by removing unused qubes,"
+    echo "old volume revisions (logical volumes ending with '-back', see 'sudo lvs'),"
+    echo "or a leftover 'Qubes41UpgradeBackup' snapshot from a previous upgrade."
+    if [ "$assumeyes" == "1" ]; then
+        echo "Re-run without --assumeyes to continue anyway (NOT RECOMMENDED)."
+        exit 1
+    fi
+    if ! confirm "---> ($stage) Continue anyway (NOT RECOMMENDED)?"; then
+        exit 1
+    fi
+}
+
 # restore legacy policy from .rpmsave files, to not change the policy semantics
 restore_rpmsave_policy() {
     local orig_policy_rpmsave_files=( "$@" )
@@ -276,6 +341,11 @@ if [ -z "${updatevm-}" ]; then
 fi
 updatevm_deps=( "$netvm" "$updatevm" )
 max_concurrency="${max_concurrency:-4}"
+# Free space (in GiB) required in the thin pool holding dom0 root and in each
+# thin pool holding qubes volumes, and the maximum thin pool metadata usage
+min_free_dom0_pool_gib=6
+min_free_vm_pool_gib=10
+max_pool_metadata_pct=90
 
 # Run prechecks first
 update_prechecks
@@ -317,6 +387,7 @@ if [ "$assumeyes" == "1" ] || confirm "-> Launch upgrade process?"; then
     fi
 
     if [ "$update" == "1" ]; then
+        check_free_space "STAGE 1"
         root_vol_name=$(get_root_volume_name)
         root_group_name=$(get_root_group_name)
         if [ -z "$root_vol_name" ]; then
@@ -399,6 +470,7 @@ if [ "$assumeyes" == "1" ] || confirm "-> Launch upgrade process?"; then
             echo "ERROR: qubes-release package is not at 4.3 version yet, complete STAGE 2 first"
             exit 1
         fi
+        check_free_space "STAGE 3"
         # xscreensaver remains unsuable while upgrading
         # it's impossible to unlock it due to PAM update
         echo "INFO: Xscreensaver has been killed. Desktop won't lock before next reboot."
@@ -469,6 +541,7 @@ if [ "$assumeyes" == "1" ] || confirm "-> Launch upgrade process?"; then
 
     if [ "$template_standalone_upgrade" == 1 ]; then
         echo "---> (STAGE 4) Upgrade templates and standalone VMs to R4.3 repository..."
+        check_free_space "STAGE 4"
         if [ "$skip_template_upgrade" != 1 ]; then
             mapfile -t template_vms < <(qvm-ls --raw-data --fields name,klass | grep 'TemplateVM$' | cut -d '|' -f 1)
         fi
